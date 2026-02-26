@@ -142,6 +142,125 @@
             ]
         };
 
+        /**
+         * サウンドエンジン
+         */
+        const SoundEngine = {
+            ctx: null,
+
+            init() {
+                this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+            },
+
+            async resume() {
+                if (!this.ctx) this.init();
+                if (this.ctx.state === 'suspended') {
+                    await this.ctx.resume();
+                }
+            },
+
+            // 落下音: 「ポンッ」
+            playDropSound() {
+                if (!this.ctx) return;
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(400, this.ctx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(100, this.ctx.currentTime + 0.1);
+
+                gain.gain.setValueAtTime(0.3, this.ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + 0.1);
+
+                osc.connect(gain);
+                gain.connect(this.ctx.destination);
+
+                osc.start();
+                osc.stop(this.ctx.currentTime + 0.1);
+            },
+
+            // 合体音: 「ポヨップォン」
+            playMergeSound(level) {
+                if (!this.ctx) return;
+                const now = this.ctx.currentTime;
+                // レベルが高い（大きい玉）ほどピッチを低くする
+                const baseFreq = 440 * Math.pow(0.85, level);
+
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+
+                osc.type = 'triangle';
+
+                // ポヨッ（急上昇）
+                osc.frequency.setValueAtTime(baseFreq * 0.5, now);
+                osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.5, now + 0.05);
+                // プォン（緩やかに下降）
+                osc.frequency.exponentialRampToValueAtTime(baseFreq, now + 0.3);
+
+                gain.gain.setValueAtTime(0.3, now);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.4);
+
+                osc.connect(gain);
+                gain.connect(this.ctx.destination);
+
+                osc.start();
+                osc.stop(now + 0.4);
+            }
+        };
+
+        /**
+         * エフェクトマネージャー
+         */
+        const EffectManager = {
+            particles: [],
+
+            // パーティクルの生成
+            createMergeEffect(x, y, color) {
+                const count = 12;
+                for (let i = 0; i < count; i++) {
+                    const angle = (Math.PI * 2 / count) * i;
+                    const speed = Math.random() * 3 + 2;
+                    this.particles.push({
+                        x: x,
+                        y: y,
+                        vx: Math.cos(angle) * speed,
+                        vy: Math.sin(angle) * speed,
+                        life: 1.0,
+                        decay: Math.random() * 0.03 + 0.02,
+                        color: color,
+                        size: Math.random() * 4 + 2
+                    });
+                }
+            },
+
+            // 更新
+            update() {
+                for (let i = this.particles.length - 1; i >= 0; i--) {
+                    const p = this.particles[i];
+                    p.x += p.vx;
+                    p.y += p.vy;
+                    p.vy += 0.1; // 重力
+                    p.life -= p.decay;
+                    if (p.life <= 0) {
+                        this.particles.splice(i, 1);
+                    }
+                }
+            },
+
+            // 描画
+            draw(ctx) {
+                ctx.save();
+                for (const p of this.particles) {
+                    ctx.globalAlpha = p.life;
+                    ctx.fillStyle = p.color;
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                ctx.restore();
+            }
+        };
+
         let engine, render, runner;
         let score = 0;
         let nextBallIndex = 0;
@@ -187,10 +306,17 @@
             updateNextBall();
 
             // イベントリスナー
-            container.addEventListener('mousedown', (e) => handleInput(e.clientX, e.target));
+            const inputHandler = (clientX) => {
+                SoundEngine.resume(); // 初回操作時にオーディオを有効化
+                handleInput(clientX);
+            };
+
+            container.addEventListener('mousedown', (e) => {
+                inputHandler(e.clientX);
+            });
             container.addEventListener('touchstart', (e) => {
                 e.preventDefault();
-                handleInput(e.touches[0].clientX, e.target);
+                inputHandler(e.touches[0].clientX);
             });
 
             // 衝突イベント
@@ -202,17 +328,33 @@
             Events.on(render, 'afterRender', () => {
                 drawLimitLine();
                 checkGameOver();
+
+                // エフェクトの更新と描画
+                EffectManager.update();
+                EffectManager.draw(render.context);
             });
+
+            console.log("Initialization complete. Canvas created.");
+        }
+
+        // 定義後、即座に初期化を試みる
+        try {
+            console.log("Script loaded. Calling init...");
+            init();
+        } catch (e) {
+            console.error("Critical error during init:", e);
         }
 
         /**
          * 入力処理
          */
-        function handleInput(clientX, target) {
+        function handleInput(clientX) {
+            console.log("Input received at x:", clientX);
             if (isGameOver || isWaiting) return;
 
             // コンテナの相対座標を取得
             const rect = container.getBoundingClientRect();
+            console.log("Container rect:", rect);
             let x = clientX - rect.left;
 
             // 画面端の制限
@@ -227,6 +369,11 @@
             }, CONFIG.dropCooldown);
 
             updateNextBall();
+            try {
+                SoundEngine.playDropSound();
+            } catch (e) {
+                console.warn("SoundEngine error:", e);
+            }
         }
 
         /**
@@ -235,11 +382,17 @@
         function dropBall(x, typeIndex) {
             const type = CONFIG.ballTypes[typeIndex];
             const ball = Bodies.circle(x, 50, type.radius, {
-                restitution: 0.3,
+                restitution: 0.1, // 反発を抑える
                 friction: 0.1,
+                frictionAir: 0.01,
                 label: 'ball',
                 render: { fillStyle: type.color },
-                plugin: { typeIndex: typeIndex }
+                plugin: {
+                    typeIndex: typeIndex,
+                    scale: 1.0,
+                    velScale: 0.0, // アニメーション用速度
+                    targetScale: 1.0
+                }
             });
 
             Composite.add(engine.world, ball);
@@ -294,11 +447,26 @@
 
                         // 新しい玉を生成
                         const newBall = Bodies.circle(midX, midY, CONFIG.ballTypes[nextIdx].radius, {
+                            restitution: 0.1,
+                            friction: 0.1,
+                            frictionAir: 0.01,
                             render: { fillStyle: CONFIG.ballTypes[nextIdx].color },
                             label: 'ball',
-                            plugin: { typeIndex: nextIdx }
+                            plugin: {
+                                typeIndex: nextIdx,
+                                scale: 0.0, // 0から開始して「ぷるん」とさせる
+                                velScale: 0.0,
+                                targetScale: 1.0
+                            }
                         });
+                        // 生成時に一瞬大きくする
+                        newBall.plugin.scale = 1.3;
+
                         Composite.add(engine.world, newBall);
+                        SoundEngine.playMergeSound(nextIdx);
+
+                        // エフェクト発火
+                        EffectManager.createMergeEffect(midX, midY, CONFIG.ballTypes[nextIdx].color);
                     }
                 }
             }
@@ -364,8 +532,31 @@
             gameOverEl.style.display = 'flex';
         }
 
-        // ゲーム開始
-        init();
+        /**
+         * アニメーション更新
+         */
+        Events.on(engine, 'beforeUpdate', () => {
+            const bodies = Composite.allBodies(engine.world);
+            const stiffness = 0.2; // バネの強さ
+            const damping = 0.85;  // 減衰
+
+            for (const body of bodies) {
+                if (body.label === 'ball' && body.plugin) {
+                    // スケールのアニメーション（バネ運動）
+                    const force = (body.plugin.targetScale - body.plugin.scale) * stiffness;
+                    body.plugin.velScale += force;
+                    body.plugin.velScale *= damping;
+                    body.plugin.scale += body.plugin.velScale;
+
+                    // Matter.jsの標準描画に反映（スプライト設定がなくてもこれは機能する）
+                    body.render.sprite.xScale = body.plugin.scale;
+                    body.render.sprite.yScale = body.plugin.scale;
+                }
+            }
+        });
+
+        // Render.bodiesの拡張は行わず、Matter.jsの標準描画を使用する
+        // (xScale/yScaleの変更が自動的に反映される)
     </script>
 
 </body>
